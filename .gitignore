@@ -1,0 +1,44 @@
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.iml
+*.swp
+*.log
+
+# C++ / CMake / MinGW build artifacts
+build/
+out/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.dylib
+*.exe
+
+# Rust & Tauri build artifacts
+target/
+src-tauri/gen/
+
+# Android & Gradle artifacts
+.gradle/
+**/build/
+**/.cxx/
+.externalNativeBuild/
+local.properties
+*.apk
+*.aab
+*.dex
+*.class
+*.jks
+*.keystore
+
+# Node / Frontend artifacts
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
