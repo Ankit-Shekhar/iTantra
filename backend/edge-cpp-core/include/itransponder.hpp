@@ -7,40 +7,53 @@
 namespace itantra::edge {
 
 // ============================================================================
-// Frame Dimensions & Bit Budget (24 bytes = 192 bits total)
+// Frame Dimensions & Non-Overlapping Bit Budget (24 bytes = 192 bits total)
 // ============================================================================
 inline constexpr std::size_t kFrameBytes = 24;
 inline constexpr std::size_t kFrameBits  = kFrameBytes * 8;  // 192 bits
 
-// Tier & Field Bit Widths
+// Payload Field Bit Widths
 inline constexpr std::size_t kGpsBits            = 51;  // Sub-meter latitude/longitude packed field
 inline constexpr std::size_t kTriageBits         = 6;   // Triage status & casualty count
 inline constexpr std::size_t kPhonemeBits        = 36;  // 6 Varnamala phonemes x 6 bits each
 inline constexpr std::size_t kSinglePhonemeBits  = 6;
 inline constexpr std::size_t kPhonemeCount       = 6;
-inline constexpr std::size_t kIntentBits         = 30;  // 3 emergency intent slots x 10 bits (1,024 concepts)
+inline constexpr std::size_t kIntentBits         = 30;  // 3 emergency intent slots x 10 bits
 inline constexpr std::size_t kSingleIntentBits   = 10;
 inline constexpr std::size_t kIntentSlotCount    = 3;
 
 // 12-Bit Prosody Vector (3 + 3 + 3 + 3 = 12 bits)
-inline constexpr std::size_t kProsodyRmsBits     = 3;   // RMS energy [-45 dBFS, -3 dBFS]
-inline constexpr std::size_t kProsodyPitchBits   = 3;   // Autocorrelation F0 stress shift
-inline constexpr std::size_t kProsodyVadBits     = 3;   // Trauma silence / gasping VAD ratio
-inline constexpr std::size_t kProsodyCadenceBits = 3;   // Syllabic cadence / hyperventilation rate
+inline constexpr std::size_t kProsodyRmsBits     = 3;
+inline constexpr std::size_t kProsodyPitchBits   = 3;
+inline constexpr std::size_t kProsodyVadBits     = 3;
+inline constexpr std::size_t kProsodyCadenceBits = 3;
 inline constexpr std::size_t kProsodyTotalBits   =
     kProsodyRmsBits + kProsodyPitchBits + kProsodyVadBits + kProsodyCadenceBits;
 
-// 16-Bit Sensor / Scene / Baro / Sequence Field (includes 4-bit ambient scene code)
+// 16-Bit Sensor / Scene / Telemetry Word
 inline constexpr std::size_t kSensorBlockBits  = 16;
 inline constexpr std::size_t kAmbientSceneBits = 4;
 
-// Remaining bits in the 192-bit frame allocated to parity / integrity core
-inline constexpr std::size_t kAllocatedPayloadBits =
+// Non-overlapping Integrity & Parity Regions (151 + 25 + 16 = 192 bits)
+inline constexpr std::size_t kPayloadBits      =
     kGpsBits + kTriageBits + kPhonemeBits + kIntentBits + kProsodyTotalBits + kSensorBlockBits;  // 151 bits
-inline constexpr std::size_t kParityCoreBits = kFrameBits - kAllocatedPayloadBits;               // 41 bits
+inline constexpr std::size_t kFecParityBits    = 25;  // Dedicated FEC parity slice (does not touch CRC)
+inline constexpr std::size_t kCrc16Bits        = 16;  // Dedicated CRC-16/CCITT-FALSE slice (does not touch FEC)
 
-static_assert(kAllocatedPayloadBits + kParityCoreBits == kFrameBits,
-              "Payload + parity bit widths must sum to exactly 192 bits");
+// Explicit Bit Offsets in the 192-Bit Frame
+inline constexpr std::size_t kGpsBitOffset       = 0;
+inline constexpr std::size_t kTriageBitOffset    = kGpsBitOffset + kGpsBits;                 // 51
+inline constexpr std::size_t kPhonemeBitOffset   = kTriageBitOffset + kTriageBits;           // 57
+inline constexpr std::size_t kIntentBitOffset    = kPhonemeBitOffset + kPhonemeBits;         // 93
+inline constexpr std::size_t kProsodyBitOffset   = kIntentBitOffset + kIntentBits;           // 123
+inline constexpr std::size_t kSensorBitOffset    = kProsodyBitOffset + kProsodyTotalBits;    // 135
+inline constexpr std::size_t kFecParityBitOffset = kSensorBitOffset + kSensorBlockBits;      // 151
+inline constexpr std::size_t kCrc16BitOffset     = kFecParityBitOffset + kFecParityBits;    // 176
+
+static_assert(kPayloadBits + kFecParityBits + kCrc16Bits == kFrameBits,
+              "Payload + FEC parity + CRC-16 must equal exactly 192 bits");
+static_assert(kCrc16BitOffset + kCrc16Bits == kFrameBits,
+              "CRC-16 field must end cleanly at bit 192");
 static_assert(kProsodyTotalBits == 12, "Prosody vector must be exactly 12 bits");
 static_assert(kPhonemeCount * kSinglePhonemeBits == kPhonemeBits, "Phoneme bit width mismatch");
 static_assert(kIntentSlotCount * kSingleIntentBits == kIntentBits, "Intent bit width mismatch");
@@ -74,8 +87,9 @@ struct DecodedFrameData {
     // 16-bit sensor/scene/telemetry word
     std::uint16_t sensor_word{0};
 
-    // Parity / error-protection bits (41 bits)
-    std::uint64_t parity_bits{0};
+    // Dedicated non-overlapping FEC parity and CRC-16 fields
+    std::uint32_t fec_parity{0};  // Uses lower kFecParityBits (25 bits)
+    std::uint16_t crc16{0};       // 16-bit CRC-16/CCITT-FALSE value
 };
 
 // ============================================================================
@@ -159,69 +173,85 @@ constexpr void unpack_prosody_12bit(std::uint16_t prosody_12b,
     cadence_3b = static_cast<std::uint8_t>(prosody_12b & 0x07U);
 }
 
+constexpr void set_frame_fec_parity(TransponderFrame& frame, std::uint32_t parity_val) noexcept {
+    pack_bits(frame.raw, kFecParityBitOffset, kFecParityBits, parity_val);
+}
+
+constexpr std::uint32_t get_frame_fec_parity(const TransponderFrame& frame) noexcept {
+    return static_cast<std::uint32_t>(
+        unpack_bits(frame.raw, kFecParityBitOffset, kFecParityBits));
+}
+
+constexpr void set_frame_crc16_field(TransponderFrame& frame, std::uint16_t crc_val) noexcept {
+    pack_bits(frame.raw, kCrc16BitOffset, kCrc16Bits, crc_val);
+}
+
+constexpr std::uint16_t get_frame_crc16_field(const TransponderFrame& frame) noexcept {
+    return static_cast<std::uint16_t>(
+        unpack_bits(frame.raw, kCrc16BitOffset, kCrc16Bits));
+}
+
 constexpr void encode_frame(TransponderFrame& frame, const DecodedFrameData& data) noexcept {
     frame.raw.fill(0U);
-    std::size_t cursor = 0;
 
-    pack_bits(frame.raw, cursor, kGpsBits, data.gps_packed);
-    cursor += kGpsBits;
-
-    pack_bits(frame.raw, cursor, kTriageBits, data.triage_packed);
-    cursor += kTriageBits;
+    pack_bits(frame.raw, kGpsBitOffset, kGpsBits, data.gps_packed);
+    pack_bits(frame.raw, kTriageBitOffset, kTriageBits, data.triage_packed);
 
     for (std::size_t i = 0; i < kPhonemeCount; ++i) {
-        pack_bits(frame.raw, cursor, kSinglePhonemeBits, data.phonemes[i]);
-        cursor += kSinglePhonemeBits;
+        pack_bits(frame.raw,
+                  kPhonemeBitOffset + (i * kSinglePhonemeBits),
+                  kSinglePhonemeBits,
+                  data.phonemes[i]);
     }
 
     for (std::size_t i = 0; i < kIntentSlotCount; ++i) {
-        pack_bits(frame.raw, cursor, kSingleIntentBits, data.intent_slots[i]);
-        cursor += kSingleIntentBits;
+        pack_bits(frame.raw,
+                  kIntentBitOffset + (i * kSingleIntentBits),
+                  kSingleIntentBits,
+                  data.intent_slots[i]);
     }
 
     const std::uint16_t prosody = pack_prosody_12bit(
         data.prosody_rms, data.prosody_pitch, data.prosody_vad, data.prosody_cadence);
-    pack_bits(frame.raw, cursor, kProsodyTotalBits, prosody);
-    cursor += kProsodyTotalBits;
+    pack_bits(frame.raw, kProsodyBitOffset, kProsodyTotalBits, prosody);
+    pack_bits(frame.raw, kSensorBitOffset, kSensorBlockBits, data.sensor_word);
 
-    pack_bits(frame.raw, cursor, kSensorBlockBits, data.sensor_word);
-    cursor += kSensorBlockBits;
-
-    pack_bits(frame.raw, cursor, kParityCoreBits, data.parity_bits);
+    // Separate non-overlapping parity and CRC-16 slots
+    set_frame_fec_parity(frame, data.fec_parity);
+    set_frame_crc16_field(frame, data.crc16);
 }
 
 constexpr DecodedFrameData decode_frame(const TransponderFrame& frame) noexcept {
     DecodedFrameData out{};
-    std::size_t cursor = 0;
 
-    out.gps_packed = unpack_bits(frame.raw, cursor, kGpsBits);
-    cursor += kGpsBits;
-
-    out.triage_packed = static_cast<std::uint8_t>(unpack_bits(frame.raw, cursor, kTriageBits));
-    cursor += kTriageBits;
+    out.gps_packed = unpack_bits(frame.raw, kGpsBitOffset, kGpsBits);
+    out.triage_packed = static_cast<std::uint8_t>(
+        unpack_bits(frame.raw, kTriageBitOffset, kTriageBits));
 
     for (std::size_t i = 0; i < kPhonemeCount; ++i) {
         out.phonemes[i] = static_cast<std::uint8_t>(
-            unpack_bits(frame.raw, cursor, kSinglePhonemeBits));
-        cursor += kSinglePhonemeBits;
+            unpack_bits(frame.raw,
+                        kPhonemeBitOffset + (i * kSinglePhonemeBits),
+                        kSinglePhonemeBits));
     }
 
     for (std::size_t i = 0; i < kIntentSlotCount; ++i) {
         out.intent_slots[i] = static_cast<std::uint16_t>(
-            unpack_bits(frame.raw, cursor, kSingleIntentBits));
-        cursor += kSingleIntentBits;
+            unpack_bits(frame.raw,
+                        kIntentBitOffset + (i * kSingleIntentBits),
+                        kSingleIntentBits));
     }
 
     const auto prosody = static_cast<std::uint16_t>(
-        unpack_bits(frame.raw, cursor, kProsodyTotalBits));
+        unpack_bits(frame.raw, kProsodyBitOffset, kProsodyTotalBits));
     unpack_prosody_12bit(
         prosody, out.prosody_rms, out.prosody_pitch, out.prosody_vad, out.prosody_cadence);
-    cursor += kProsodyTotalBits;
 
-    out.sensor_word = static_cast<std::uint16_t>(unpack_bits(frame.raw, cursor, kSensorBlockBits));
-    cursor += kSensorBlockBits;
+    out.sensor_word = static_cast<std::uint16_t>(
+        unpack_bits(frame.raw, kSensorBitOffset, kSensorBlockBits));
 
-    out.parity_bits = unpack_bits(frame.raw, cursor, kParityCoreBits);
+    out.fec_parity = get_frame_fec_parity(frame);
+    out.crc16      = get_frame_crc16_field(frame);
 
     return out;
 }
