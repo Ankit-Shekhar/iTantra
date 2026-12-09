@@ -2,17 +2,16 @@
 
 namespace itantra::edge {
 
-std::uint16_t compute_crc16_ccitt_false(const std::uint8_t* data, std::size_t length) noexcept {
-    std::uint16_t crc = kCrc16CcittFalseInit;
-
-    if (data == nullptr || length == 0) {
-        return static_cast<std::uint16_t>(crc ^ kCrc16CcittFalseXorOut);
+std::uint16_t compute_crc16_ccitt_false(const std::uint8_t* data,
+                                      std::size_t length,
+                                      std::uint16_t init) noexcept {
+    if (length > 0 && data == nullptr) {
+        return 0U;
     }
 
+    std::uint16_t crc = init;
     for (std::size_t i = 0; i < length; ++i) {
-        crc = static_cast<std::uint16_t>(
-            crc ^ static_cast<std::uint16_t>(static_cast<std::uint16_t>(data[i]) << 8));
-
+        crc ^= static_cast<std::uint16_t>(data[i]) << 8;
         for (int bit = 0; bit < 8; ++bit) {
             if ((crc & 0x8000U) != 0U) {
                 crc = static_cast<std::uint16_t>((crc << 1) ^ kCrc16CcittFalsePoly);
@@ -21,7 +20,6 @@ std::uint16_t compute_crc16_ccitt_false(const std::uint8_t* data, std::size_t le
             }
         }
     }
-
     return static_cast<std::uint16_t>(crc ^ kCrc16CcittFalseXorOut);
 }
 

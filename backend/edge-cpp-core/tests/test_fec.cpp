@@ -38,7 +38,7 @@ int main() {
         assert(gf8_div(0U, x == 0U ? 1U : x) == 0U);
     }
 
-    // Step 2B + Step 2C: RS systematic encoding, syndrome check, and BM + Chien + Forney decode
+    // RS systematic encoding, syndrome check, and BM + Chien + Forney decode
     constexpr std::size_t kDataLen = 16;
     constexpr std::size_t kNsym    = 6;
 
@@ -81,7 +81,7 @@ int main() {
 
     // Step 2D: TransponderFrame parity encoding and single-byte payload recovery
     RsGenerator frame_gen{};
-    assert(rs_build_generator(2, frame_gen));  // 2 parity bytes (16 bits) -> corrects 1 byte error
+    assert(rs_build_generator(2, frame_gen));
 
     DecodedFrameData frame_in{};
     frame_in.gps_packed      = 0x0123456789ABCDULL & ((1ULL << kGpsBits) - 1ULL);
@@ -103,6 +103,56 @@ int main() {
     assert(rs_decode_payload_parity(damaged_frame, frame_gen));
     assert(damaged_frame.raw == good_frame.raw);
 
-    std::cout << "PASS: Step 2D frame FEC parity and payload error recovery verified.\n";
+    // Step 3 (BCH over GF(2^6)): t = 3 on n = 63 (r = 18 parity bits, k = 45 data bits)
+    Bch6Code bch{};
+    assert(bch6_build_code(3, bch, kBch6MaxLen));
+    assert(bch.n == 63);
+    assert(bch.r == 18);
+    assert(bch.k == 45);
+
+    std::array<std::uint8_t, 45> bch_msg{};
+    for (std::size_t i = 0; i < bch_msg.size(); ++i) {
+        bch_msg[i] = static_cast<std::uint8_t>(((i * 7U + 3U) % 5U) < 2U ? 1U : 0U);
+    }
+
+    std::array<std::uint8_t, 18> bch_parity{};
+    assert(bch6_encode_systematic(
+        bch_msg.data(), bch_msg.size(), bch, bch_parity.data(), bch_parity.size()));
+
+    std::array<std::uint8_t, 63> expected_bch_cw{};
+    for (std::size_t i = 0; i < bch.k; ++i) {
+        expected_bch_cw[i] = bch_msg[i];
+    }
+    for (std::size_t i = 0; i < bch.r; ++i) {
+        expected_bch_cw[bch.k + i] = bch_parity[i];
+    }
+
+    std::array<std::uint8_t, 63> clean_bch_cw = expected_bch_cw;
+    assert(bch6_decode_correct(clean_bch_cw.data(), clean_bch_cw.size(), bch));
+    assert(clean_bch_cw == expected_bch_cw);
+
+    // 3 bit flips (at most t = 3): one in data, one at index 25, one in parity
+    std::array<std::uint8_t, 63> err3_bch_cw = expected_bch_cw;
+    err3_bch_cw[3]  ^= 1U;
+    err3_bch_cw[25] ^= 1U;
+    err3_bch_cw[58] ^= 1U;
+    assert(bch6_decode_correct(err3_bch_cw.data(), err3_bch_cw.size(), bch));
+    assert(err3_bch_cw == expected_bch_cw);
+
+    /// 4 bit flips (> t = 3): bounded-distance decoding is not guaranteed to detect > t errors;
+    // either decoding fails (returns false) or miscorrects to a different codeword than expected_bch_cw.
+    std::array<std::uint8_t, 63> err4_bch_cw = expected_bch_cw;
+    err4_bch_cw[1]  ^= 1U;
+    err4_bch_cw[12] ^= 1U;
+    err4_bch_cw[33] ^= 1U;
+    err4_bch_cw[50] ^= 1U;
+    if (bch6_decode_correct(err4_bch_cw.data(), err4_bch_cw.size(), bch)) {
+        std::array<std::uint8_t, 63> check_syn{};
+        assert(bch6_compute_syndromes(
+            err4_bch_cw.data(), err4_bch_cw.size(), bch, check_syn.data(), check_syn.size()));
+        assert(err4_bch_cw != expected_bch_cw);
+    }
+
+    std::cout << "PASS: Step 2D and binary BCH over GF(2^6) verified.\n";
     return 0;
 }

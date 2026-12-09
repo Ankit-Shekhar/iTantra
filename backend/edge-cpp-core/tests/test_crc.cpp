@@ -16,7 +16,7 @@ int main() {
     // 1. Standard check vector: ASCII "123456789" -> 0x29B1 (CRC-16/CCITT-FALSE)
     const std::array<std::uint8_t, 9> check_vec{
         0x31U, 0x32U, 0x33U, 0x34U, 0x35U, 0x36U, 0x37U, 0x38U, 0x39U};
-    const std::uint16_t check_crc = compute_crc16_ccitt_false(check_vec);
+    const std::uint16_t check_crc = compute_crc16_ccitt_false(check_vec.data(), check_vec.size());
     assert(check_crc == kCrc16CcittFalseCheck);
 
     // 2. Build frame with payload + dedicated FEC parity, then compute and store CRC-16

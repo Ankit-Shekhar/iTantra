@@ -138,6 +138,171 @@ bool bm_find_locator(const std::array<std::uint8_t, kMaxRsParity>& syndromes,
     return out_deg <= max_errors;
 }
 
+// Multiplies binary polynomial `a_desc[0..deg_a]` by binary polynomial `b_desc[0..deg_b]` over GF(2).
+bool gf2_poly_mul_desc(const std::uint8_t* a_desc,
+                       std::size_t deg_a,
+                       const std::uint8_t* b_desc,
+                       std::size_t deg_b,
+                       std::uint8_t* out_desc,
+                       std::size_t out_capacity,
+                       std::size_t& out_deg) noexcept {
+    if (deg_a + deg_b >= out_capacity) {
+        return false;
+    }
+    for (std::size_t i = 0; i <= deg_a + deg_b; ++i) {
+        out_desc[i] = 0U;
+    }
+    for (std::size_t i = 0; i <= deg_a; ++i) {
+        if ((a_desc[i] & 1U) != 0U) {
+            for (std::size_t j = 0; j <= deg_b; ++j) {
+                out_desc[i + j] = static_cast<std::uint8_t>(
+                    (out_desc[i + j] ^ (b_desc[j] & 1U)) & 1U);
+            }
+        }
+    }
+    out_deg = deg_a + deg_b;
+    return true;
+}
+
+// Builds minimal polynomial over GF(2) for the 2-cyclotomic coset of exponent `start_exp` mod 63.
+bool gf6_build_minimal_poly(std::size_t start_exp,
+                            std::uint8_t* out_desc,
+                            std::size_t out_capacity,
+                            std::size_t& out_deg) noexcept {
+    const auto& gf6 = get_gf6_tables();
+    std::array<bool, kGf6Period> visited{};
+    std::array<std::size_t, 6> coset{};
+    std::size_t coset_len = 0;
+
+    std::size_t cur = start_exp % kGf6Period;
+    while (!visited[cur] && coset_len < coset.size()) {
+        visited[cur] = true;
+        coset[coset_len++] = cur;
+        cur = (cur * 2U) % kGf6Period;
+    }
+
+    // Start with polynomial = 1 (degree 0)
+    std::array<std::uint8_t, kBch6MaxParity + 1> poly{};
+    std::array<std::uint8_t, kBch6MaxParity + 1> next{};
+    poly[0] = 1U;
+    std::size_t deg = 0;
+
+    // In GF(2^6), (x + alpha^e) over GF(2^6) is multiplied across coset elements;
+    // since coset is closed under squaring, the product has coefficients in GF(2).
+    // Build via GF(2^6) coefficients first, then take real parts (low 1 bit).
+    std::array<std::uint8_t, 8> gf6_poly{};
+    std::array<std::uint8_t, 8> gf6_next{};
+    gf6_poly[0] = 1U;
+    std::size_t gf6_deg = 0;
+
+    for (std::size_t c = 0; c < coset_len; ++c) {
+        const std::uint8_t root = gf6.exp[coset[c]];
+        gf6_next.fill(0U);
+        for (std::size_t i = 0; i <= gf6_deg; ++i) {
+            gf6_next[i] = gf6_add(gf6_next[i], gf6_poly[i]);
+            gf6_next[i + 1] = gf6_add(gf6_next[i + 1], gf6_mul(gf6_poly[i], root));
+        }
+        ++gf6_deg;
+        gf6_poly = gf6_next;
+    }
+
+    if (gf6_deg >= out_capacity) {
+        return false;
+    }
+    for (std::size_t i = 0; i <= gf6_deg; ++i) {
+        out_desc[i] = static_cast<std::uint8_t>(gf6_poly[i] & 1U);
+    }
+    out_deg = gf6_deg;
+    (void)poly;
+    (void)next;
+    (void)deg;
+    return true;
+}
+
+std::uint8_t gf6_eval_asc_bits(const std::uint8_t* bits_asc,
+                               std::size_t len,
+                               std::uint8_t x) noexcept {
+    std::uint8_t acc = 0U;
+    std::uint8_t x_pow = 1U;
+    for (std::size_t i = 0; i < len; ++i) {
+        if ((bits_asc[i] & 1U) != 0U) {
+            acc = gf6_add(acc, x_pow);
+        }
+        x_pow = gf6_mul(x_pow, x);
+    }
+    return acc;
+}
+
+std::uint8_t gf6_eval_lambda_asc(const std::array<std::uint8_t, 2 * kBch6MaxT + 1>& lambda_asc,
+                                 std::size_t deg,
+                                 std::uint8_t z) noexcept {
+    std::uint8_t acc = 0U;
+    std::uint8_t z_pow = 1U;
+    for (std::size_t i = 0; i <= deg; ++i) {
+        acc = gf6_add(acc, gf6_mul(lambda_asc[i], z_pow));
+        z_pow = gf6_mul(z_pow, z);
+    }
+    return acc;
+}
+
+bool bm_find_binary_locator(const std::array<std::uint8_t, 2 * kBch6MaxT>& syndromes,
+                            std::size_t num_syn,
+                            std::array<std::uint8_t, 2 * kBch6MaxT + 1>& out_lambda,
+                            std::size_t& out_deg) noexcept {
+    const std::size_t max_errors = num_syn / 2;
+
+    out_lambda.fill(0U);
+    out_lambda[0] = 1U;
+
+    std::array<std::uint8_t, 2 * kBch6MaxT + 1> b_poly{};
+    b_poly[0] = 1U;
+
+    std::size_t l_cur = 0;
+    std::size_t m_shift = 1;
+    std::uint8_t b_disc = 1U;
+
+    for (std::size_t n = 0; n < num_syn; ++n) {
+        std::uint8_t d = syndromes[n];
+        for (std::size_t i = 1; i <= l_cur; ++i) {
+            d = gf6_add(d, gf6_mul(out_lambda[i], syndromes[n - i]));
+        }
+
+        if (d == 0U) {
+            ++m_shift;
+        } else if (2 * l_cur <= n) {
+            std::array<std::uint8_t, 2 * kBch6MaxT + 1> t_poly = out_lambda;
+            const std::uint8_t scale = gf6_div(d, b_disc);
+
+            for (std::size_t i = 0; i + m_shift <= 2 * kBch6MaxT; ++i) {
+                if (b_poly[i] != 0U) {
+                    out_lambda[i + m_shift] = gf6_add(
+                        out_lambda[i + m_shift], gf6_mul(scale, b_poly[i]));
+                }
+            }
+
+            l_cur = (n + 1) - l_cur;
+            if (l_cur > max_errors) {
+                return false;
+            }
+            b_poly = t_poly;
+            b_disc = d;
+            m_shift = 1;
+        } else {
+            const std::uint8_t scale = gf6_div(d, b_disc);
+            for (std::size_t i = 0; i + m_shift <= 2 * kBch6MaxT; ++i) {
+                if (b_poly[i] != 0U) {
+                    out_lambda[i + m_shift] = gf6_add(
+                        out_lambda[i + m_shift], gf6_mul(scale, b_poly[i]));
+                }
+            }
+            ++m_shift;
+        }
+    }
+
+    out_deg = l_cur;
+    return out_deg <= max_errors;
+}
+
 }  // namespace
 
 const Gf6Tables& get_gf6_tables() noexcept {
@@ -395,6 +560,177 @@ bool rs_decode_payload_parity(TransponderFrame& frame, const RsGenerator& gen) n
         frame.raw[i] = cw[i];
     }
     return true;
+}
+
+bool bch6_build_code(std::size_t t,
+                     Bch6Code& out_code,
+                     std::size_t n) noexcept {
+    if (t == 0 || t > kBch6MaxT || n == 0 || n > kBch6MaxLen) {
+        return false;
+    }
+
+    std::array<bool, kGf6Period> coset_seen{};
+    std::array<std::uint8_t, kBch6MaxParity + 1> g_desc{};
+    std::array<std::uint8_t, kBch6MaxParity + 1> prod_desc{};
+    g_desc[0] = 1U;
+    std::size_t g_deg = 0;
+
+    for (std::size_t i = 1; i <= 2 * t; ++i) {
+        const std::size_t exp_mod = i % kGf6Period;
+        if (coset_seen[exp_mod]) {
+            continue;
+        }
+
+        std::array<std::uint8_t, 8> min_poly_desc{};
+        std::size_t min_deg = 0;
+        if (!gf6_build_minimal_poly(exp_mod, min_poly_desc.data(), min_poly_desc.size(), min_deg)) {
+            return false;
+        }
+
+        // Mark all cyclotomic conjugates in this coset as included
+        std::size_t cur = exp_mod;
+        for (std::size_t step = 0; step < kGf6Period; ++step) {
+            if (coset_seen[cur]) {
+                break;
+            }
+            coset_seen[cur] = true;
+            cur = (cur * 2U) % kGf6Period;
+        }
+
+        std::size_t next_deg = 0;
+        if (!gf2_poly_mul_desc(g_desc.data(), g_deg,
+                               min_poly_desc.data(), min_deg,
+                               prod_desc.data(), prod_desc.size(), next_deg)) {
+            return false;
+        }
+        g_desc = prod_desc;
+        g_deg = next_deg;
+    }
+
+    if (g_deg == 0 || g_deg >= n || g_deg > kBch6MaxParity) {
+        return false;
+    }
+
+    out_code.t = t;
+    out_code.n = n;
+    out_code.r = g_deg;
+    out_code.k = n - g_deg;
+    out_code.gen_bits_desc.fill(0U);
+    for (std::size_t i = 0; i <= g_deg; ++i) {
+        out_code.gen_bits_desc[i] = static_cast<std::uint8_t>(g_desc[i] & 1U);
+    }
+    return true;
+}
+
+bool bch6_encode_systematic(const std::uint8_t* msg_bits,
+                           std::size_t msg_len,
+                           const Bch6Code& code,
+                           std::uint8_t* parity_bits_out,
+                           std::size_t parity_capacity) noexcept {
+    if (code.r == 0 || code.k == 0 || msg_len != code.k || msg_bits == nullptr ||
+        parity_bits_out == nullptr || parity_capacity < code.r) {
+        return false;
+    }
+
+    // Shift-register remainder of x^r * m(x) mod g(x) over GF(2)
+    std::array<std::uint8_t, kBch6MaxParity> rem{};
+    for (std::size_t i = 0; i < code.k; ++i) {
+        const std::uint8_t bit = static_cast<std::uint8_t>(msg_bits[i] & 1U);
+        const std::uint8_t fb = static_cast<std::uint8_t>((bit ^ rem[0]) & 1U);
+        for (std::size_t j = 0; j < code.r; ++j) {
+            const std::uint8_t next_r = (j + 1 < code.r) ? rem[j + 1] : 0U;
+            rem[j] = static_cast<std::uint8_t>(
+                (next_r ^ (fb & code.gen_bits_desc[j + 1])) & 1U);
+        }
+    }
+
+    for (std::size_t i = 0; i < code.r; ++i) {
+        parity_bits_out[i] = static_cast<std::uint8_t>(rem[i] & 1U);
+    }
+    return true;
+}
+
+bool bch6_compute_syndromes(const std::uint8_t* codeword_bits,
+                            std::size_t codeword_len,
+                            const Bch6Code& code,
+                            std::uint8_t* syndromes_out,
+                            std::size_t syndromes_capacity) noexcept {
+    if (code.t == 0 || code.n == 0 || codeword_len != code.n || codeword_bits == nullptr ||
+        syndromes_out == nullptr || syndromes_capacity < 2 * code.t) {
+        return false;
+    }
+
+    // Convert descending codeword bits c[0..n-1] (where c[0] is coeff of x^(n-1)) into ascending
+    // polynomial order r_0 + r_1*x + ... + r_{n-1}*x^{n-1} so R(alpha^j) is evaluated cleanly.
+    std::array<std::uint8_t, kBch6MaxLen> asc{};
+    for (std::size_t i = 0; i < code.n; ++i) {
+        asc[i] = static_cast<std::uint8_t>(codeword_bits[code.n - 1 - i] & 1U);
+    }
+
+    const auto& gf6 = get_gf6_tables();
+    bool all_zero = true;
+
+    for (std::size_t j = 1; j <= 2 * code.t; ++j) {
+        const std::uint8_t alpha_j = gf6.exp[j % kGf6Period];
+        const std::uint8_t syn = gf6_eval_asc_bits(asc.data(), code.n, alpha_j);
+        syndromes_out[j - 1] = syn;
+        if (syn != 0U) {
+            all_zero = false;
+        }
+    }
+
+    return all_zero;
+}
+
+bool bch6_decode_correct(std::uint8_t* codeword_bits_inout,
+                         std::size_t codeword_len,
+                         const Bch6Code& code) noexcept {
+    if (code.t == 0 || code.n == 0 || codeword_len != code.n || codeword_bits_inout == nullptr) {
+        return false;
+    }
+
+    std::array<std::uint8_t, 2 * kBch6MaxT> syndromes{};
+    if (bch6_compute_syndromes(
+            codeword_bits_inout, codeword_len, code, syndromes.data(), syndromes.size())) {
+        return true;
+    }
+
+    std::array<std::uint8_t, 2 * kBch6MaxT + 1> lambda{};
+    std::size_t deg = 0;
+    if (!bm_find_binary_locator(syndromes, 2 * code.t, lambda, deg) || deg == 0) {
+        return false;
+    }
+
+    // For descending codeword bit `idx` (coeff of x^(n - 1 - idx)), error locator is
+    // X = alpha^(n - 1 - idx), so root condition for Lambda(z) is z = X^(-1) = alpha^(-(n-1-idx)).
+    const auto& gf6 = get_gf6_tables();
+    std::size_t found_roots = 0;
+    std::array<std::size_t, kBch6MaxT> err_indices{};
+
+    for (std::size_t idx = 0; idx < code.n; ++idx) {
+        const std::size_t exp_pos = (code.n - 1 - idx) % kGf6Period;
+        const std::size_t inv_exp = (kGf6Period - exp_pos) % kGf6Period;
+        const std::uint8_t z_inv = gf6.exp[inv_exp];
+
+        if (gf6_eval_lambda_asc(lambda, deg, z_inv) == 0U) {
+            if (found_roots >= deg) {
+                return false;
+            }
+            err_indices[found_roots++] = idx;
+        }
+    }
+
+    if (found_roots != deg) {
+        return false;
+    }
+
+    for (std::size_t r = 0; r < found_roots; ++r) {
+        codeword_bits_inout[err_indices[r]] =
+            static_cast<std::uint8_t>((codeword_bits_inout[err_indices[r]] ^ 1U) & 1U);
+    }
+
+    return bch6_compute_syndromes(
+        codeword_bits_inout, codeword_len, code, syndromes.data(), syndromes.size());
 }
 
 }  // namespace itantra::edge
