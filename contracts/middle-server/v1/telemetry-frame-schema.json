@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://itantra.local/schemas/middle-server/v1/telemetry-frame.schema.json",
+  "title": "iTantra Telemetry Frame Contract v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["packet_id", "source_device_id", "captured_at_ms", "wire_hex"],
+  "properties": {
+    "packet_id": { "type": "string", "minLength": 8, "maxLength": 128 },
+    "source_device_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "transport": {
+      "type": "string",
+      "enum": ["direct_http", "ble_relay", "lora_gateway", "replay"],
+      "default": "direct_http"
+    },
+    "captured_at_ms": { "type": "integer", "minimum": 0 },
+    "wire_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{48}$"
+    },
+    "integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protected_bytes": { "type": "integer", "minimum": 1, "maximum": 24, "default": 22 },
+        "parity_symbols": { "type": "integer", "minimum": 0, "maximum": 16, "default": 2 },
+        "crc16": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "attempt_rs_repair": { "type": "boolean", "default": true }
+      }
+    },
+    "packet_hint": { "$ref": "#/$defs/TelemetryPacket" }
+  },
+  "$defs": {
+    "Prosody": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rms", "pitch", "vad", "cadence"],
+      "properties": {
+        "rms": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "pitch": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "vad": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "cadence": { "type": "integer", "minimum": 0, "maximum": 255 }
+      }
+    },
+    "TelemetryPacket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "gps_packed",
+        "triage_packed",
+        "phonemes",
+        "intent_slots",
+        "prosody",
+        "sensor_word"
+      ],
+      "properties": {
+        "gps_packed": { "type": "integer", "minimum": 0, "maximum": 2251799813685247 },
+        "triage_packed": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "phonemes": {
+          "type": "array",
+          "minItems": 6,
+          "maxItems": 6,
+          "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+        },
+        "intent_slots": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": { "type": "integer", "minimum": 0, "maximum": 65535 }
+        },
+        "prosody": { "$ref": "#/$defs/Prosody" },
+        "sensor_word": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "fec_parity": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 0 },
+        "crc16": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 0 }
+      }
+    }
+  }
+}

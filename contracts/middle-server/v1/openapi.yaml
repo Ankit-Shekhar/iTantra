@@ -1,0 +1,179 @@
+openapi: 3.1.0
+info:
+  title: iTantra Middle Server API
+  version: 1.0.0
+  description: Ingestion, RS/CRC verification, deduplication, and basecamp TTS routing contract.
+
+paths:
+  /healthz:
+    get:
+      summary: Liveness and codec readiness check
+      responses:
+        "200":
+          description: Service is ready
+
+  /api/v1/telemetry/frames:
+    post:
+      summary: Ingest a single 24-byte telemetry frame
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IngestFrameRequest"
+      responses:
+        "202":
+          description: Accepted and queued (or deduplicated)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestFrameResponse"
+        "400":
+          description: Invalid payload or GPS range
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/telemetry/batch:
+    post:
+      summary: Ingest a batch of offline-buffered frames
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [frames]
+              properties:
+                frames:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/IngestFrameRequest"
+      responses:
+        "200":
+          description: Batch results
+
+  /api/v1/basecamp/queue:
+    get:
+      summary: Poll pending TTS dispatch items
+      parameters:
+        - name: after_seq
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        "200":
+          description: Pending dispatch list
+
+  /api/v1/basecamp/ack/{packet_id}:
+    post:
+      summary: Acknowledge basecamp TTS playback outcome
+      parameters:
+        - name: packet_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [spoken, failed] }
+                audio_duration_ms: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: Acknowledged
+
+  /api/v1/telemetry/{packet_id}:
+    get:
+      summary: Fetch stored frame and TTS state
+      parameters:
+        - name: packet_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Stored telemetry record
+        "404":
+          description: Not found
+
+components:
+  schemas:
+    Prosody:
+      type: object
+      required: [rms, pitch, vad, cadence]
+      properties:
+        rms: { type: integer, minimum: 0, maximum: 255 }
+        pitch: { type: integer, minimum: 0, maximum: 255 }
+        vad: { type: integer, minimum: 0, maximum: 255 }
+        cadence: { type: integer, minimum: 0, maximum: 255 }
+
+    TelemetryPacket:
+      type: object
+      required: [gps_packed, triage_packed, phonemes, intent_slots, prosody, sensor_word]
+      properties:
+        gps_packed: { type: integer, minimum: 0, maximum: 2251799813685247 }
+        triage_packed: { type: integer, minimum: 0, maximum: 255 }
+        phonemes:
+          type: array
+          minItems: 6
+          maxItems: 6
+          items: { type: integer, minimum: 0, maximum: 255 }
+        intent_slots:
+          type: array
+          minItems: 3
+          maxItems: 3
+          items: { type: integer, minimum: 0, maximum: 65535 }
+        prosody: { $ref: "#/components/schemas/Prosody" }
+        sensor_word: { type: integer, minimum: 0, maximum: 65535 }
+        fec_parity: { type: integer, minimum: 0, maximum: 4294967295, default: 0 }
+        crc16: { type: integer, minimum: 0, maximum: 65535, default: 0 }
+
+    IngestFrameRequest:
+      type: object
+      required: [packet_id, source_device_id, captured_at_ms, wire_hex]
+      properties:
+        packet_id: { type: string, minLength: 8, maxLength: 128 }
+        source_device_id: { type: string, minLength: 1, maxLength: 128 }
+        transport:
+          type: string
+          enum: [direct_http, ble_relay, lora_gateway, replay]
+          default: direct_http
+        captured_at_ms: { type: integer, minimum: 0 }
+        wire_hex: { type: string, pattern: "^[0-9a-fA-F]{48}$" }
+        integrity:
+          type: object
+          properties:
+            protected_bytes: { type: integer, minimum: 1, maximum: 24, default: 22 }
+            parity_symbols: { type: integer, minimum: 0, maximum: 16, default: 2 }
+            crc16: { type: integer, minimum: 0, maximum: 65535 }
+            attempt_rs_repair: { type: boolean, default: true }
+        packet_hint: { $ref: "#/components/schemas/TelemetryPacket" }
+
+    IngestFrameResponse:
+      type: object
+      required: [accepted, duplicate, packet_id, fec_status, crc_valid, packet, queue_seq]
+      properties:
+        accepted: { type: boolean }
+        duplicate: { type: boolean }
+        packet_id: { type: string }
+        fec_status: { type: string, enum: [ok, repaired, failed, unchecked] }
+        crc_valid: { type: boolean }
+        packet: { $ref: "#/components/schemas/TelemetryPacket" }
+        queue_seq: { type: integer, minimum: 1 }
+
+    ErrorResponse:
+      type: object
+      required: [error_code, message, retryable]
+      properties:
+        error_code: { type: string }
+        message: { type: string }
+        packet_id: { type: string }
+        retryable: { type: boolean }
